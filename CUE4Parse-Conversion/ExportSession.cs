@@ -65,6 +65,14 @@ public interface IExportSession
         GameFile packageFile,
         int exportIndex,
         CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Queues an exporter and returns the canonical instance for its ObjectPath.
+    /// FModel's texture projection calls this to share one built ExportFile list
+    /// between the preview pass and the later disk write; <see cref="Add(ExporterBase)"/>
+    /// discards that canonical instance.
+    /// </summary>
+    ExporterBase AddOrGet(ExporterBase exporter);
 }
 
 public sealed class ExportSession(Action<StreamingLevelFilterArgs, CancellationToken>? streamingLevelFilter = null) : IExportSession, INotifyPropertyChanged, IDisposable
