@@ -12,22 +12,62 @@ using CUE4Parse.UE4.Assets.Exports.Component.SplineMesh;
 using CUE4Parse.UE4.Assets.Exports.Engine;
 using CUE4Parse.UE4.Assets.Exports.Flash;
 using CUE4Parse.UE4.Assets.Exports.GeometryCollection;
+using CUE4Parse.UE4.Assets.Exports.HairStrands;
 using CUE4Parse.UE4.Assets.Exports.Houdini;
 using CUE4Parse.UE4.Assets.Exports.Material;
+using CUE4Parse.UE4.Assets.Exports.Paper2D;
 using CUE4Parse.UE4.Assets.Exports.Rig;
 using CUE4Parse.UE4.Assets.Exports.StaticMesh;
 using CUE4Parse.UE4.Assets.Exports.Texture;
 using CUE4Parse.UE4.Assets.Exports.Wwise;
 using CUE4Parse.UE4.Objects.Engine;
 using CUE4Parse.UE4.Objects.Engine.Animation;
+using CUE4Parse.UE4.Versions;
 using CUE4Parse_Conversion.Exporters;
+using CUE4Parse_Conversion.Exporters.Paper2D;
 using CUE4Parse_Conversion.Exporters.Custom;
 using CUE4Parse_Conversion.Dto;
 using CUE4Parse_Conversion.Options;
 
 namespace CUE4Parse_Conversion;
 
-public sealed class ExportSession(Action<StreamingLevelFilterArgs, CancellationToken>? streamingLevelFilter = null) : INotifyPropertyChanged, IDisposable
+public interface IExportSession
+{
+    ExportOptions Options { get; }
+    ExportSessionCache Cache { get; }
+    bool AttachMaterials { get; }
+    DirectoryInfo BaseDirectory { get; }
+    Action<StreamingLevelFilterArgs, CancellationToken>? StreamingLevelFilter { get; }
+    SemaphoreSlim StreamingLevelFilterLock { get; }
+    PbrMaterialDto ResolveMaterial(UMaterialInterface material, EMaterialDepth? depth = null);
+    IExportSession Add(UObject export);
+    IExportSession Add(ExporterBase exporter);
+    string ResolveOutputPath(string savePath, string ext, string? nameSuffix = null);
+
+    /// <summary>
+    /// Optional host-provided format extension. FModel supplies one so the UEFormat
+    /// writers can append the FMODEL_* attributes; null preserves official behavior.
+    /// Declared on the interface because exporters reach the session through it.
+    /// </summary>
+    IExportSessionExtension? Extension { get; }
+
+    /// <summary>Stable identity shared by Export Session and FModel Print feedback.</summary>
+    string OperationId { get; }
+
+    /// <summary>
+    /// Reloads an export that a deferred queue entry only referenced weakly. Upstream
+    /// queues a strong exporter per root, so a large pending batch pins every package
+    /// graph; this seam lets the fork hold a weak reference plus the identity needed
+    /// to reload instead.
+    /// </summary>
+    Task<UObject> ResolveDeferredExportAsync(
+        IFileProvider provider,
+        GameFile packageFile,
+        int exportIndex,
+        CancellationToken cancellationToken);
+}
+
+public sealed class ExportSession(Action<StreamingLevelFilterArgs, CancellationToken>? streamingLevelFilter = null) : IExportSession, INotifyPropertyChanged, IDisposable
 {
     private const int MaxActiveTaskCount = 64;
 
@@ -44,8 +84,8 @@ public sealed class ExportSession(Action<StreamingLevelFilterArgs, CancellationT
         AttachMaterials = options.MeshFormat is EMeshFormat.Gltf2 or EMeshFormat.USD && options.ExportMaterials;
     }
 
-    internal readonly Action<StreamingLevelFilterArgs, CancellationToken>? _streamingLevelFilter = streamingLevelFilter;
-    internal readonly SemaphoreSlim _streamingLevelFilterLock = new(1, 1);
+    public Action<StreamingLevelFilterArgs, CancellationToken>? StreamingLevelFilter { get; } = streamingLevelFilter;
+    public SemaphoreSlim StreamingLevelFilterLock { get; } = new(1, 1);
 
     /// <summary>Optional host-provided mesh-format extension. Null preserves upstream behavior.</summary>
     public IExportSessionExtension? Extension { get; init; }
@@ -61,10 +101,12 @@ public sealed class ExportSession(Action<StreamingLevelFilterArgs, CancellationT
     public int MaxDegreeOfParallelism { get; init; } = Math.Max(1, Math.Min(Environment.ProcessorCount, 8));
 
     private DirectoryInfo? _baseDirectory;
-    internal DirectoryInfo BaseDirectory => _baseDirectory ?? throw new InvalidOperationException("Session is not currently running.");
+    public DirectoryInfo BaseDirectory => _baseDirectory ?? throw new InvalidOperationException("Session is not currently running.");
 
     private ExportOptions? _options;
-    internal ExportOptions Options => _options ?? throw new InvalidOperationException("Session is not currently running.");
+    public ExportOptions Options => _options ?? throw new InvalidOperationException("Session is not currently running.");
+
+    string IExportSession.ResolveOutputPath(string savePath, string ext, string? nameSuffix) => ResolveOutputPath(savePath, ext, nameSuffix);
 
     // Parsed-material and saved-texture reuse for one run. Adopted from upstream: the GLTF
     // and USD material paths resolve materials through this cache, so it must exist even
@@ -97,7 +139,7 @@ public sealed class ExportSession(Action<StreamingLevelFilterArgs, CancellationT
     /// are collected before a worker starts. Use <see cref="Add(ExporterBase)"/> when
     /// the exact in-memory exporter state must remain alive.
     /// </summary>
-    public ExportSession Add(UObject export)
+    public IExportSession Add(UObject export)
     {
         ArgumentNullException.ThrowIfNull(export);
         EnsureSupportedExportType(export);
@@ -114,11 +156,15 @@ public sealed class ExportSession(Action<StreamingLevelFilterArgs, CancellationT
             or UHoudiniStaticMesh
             or UIRMesh
             or UGeometryCollection
+            or UGroomAsset
             or USkeleton
             or UPoseAsset
             or UAnimationAsset
             or UDNAAsset
             or UWorld
+            or UBlueprintGeneratedClass
+            or UPaperFlipbook
+            or UPaperSprite
             or ALandscapeProxy
             or ULandscapeComponent
             or USplineMeshComponent
@@ -127,6 +173,10 @@ public sealed class ExportSession(Action<StreamingLevelFilterArgs, CancellationT
         {
             return;
         }
+
+        // Dead by Daylight tile maps are exporter-supported only for that game.
+        if (export is UPaperTileMap tileMap && tileMap.Game is EGame.GAME_DeadByDaylight)
+            return;
 
         if (EmbeddedFilesDto.Supports(export))
             return;
@@ -139,17 +189,23 @@ public sealed class ExportSession(Action<StreamingLevelFilterArgs, CancellationT
         return export switch
         {
             UTexture texture => new TextureExporter(texture),
+            UPaperFlipbook flipbook => new FlipbookExporter(flipbook),
+            UPaperSprite sprite => new SpriteExporter(sprite),
             UMaterialInterface material => new MaterialExporter(material),
             USkinnedAsset skinnedAsset => new SkinnedAssetExporter(skinnedAsset),
             UStaticMesh staticMesh => new StaticMeshExporter(staticMesh),
             UHoudiniStaticMesh houdiniMesh => new HoudiniStaticMeshExporter(houdiniMesh),
             UIRMesh irMesh => new IRMeshExporter(irMesh),
             UGeometryCollection geometryCollection => new GeometryCollectionExporter(geometryCollection),
+            UGroomAsset groom => new GroomExporter(groom),
+            // UGroomBindingAsset groomBinding => new GroomBindingExporter(groomBinding),
             USkeleton skeleton => new SkeletonExporter(skeleton),
             UPoseAsset poseAsset => new PoseAssetExporter(poseAsset),
             UAnimationAsset animation => new AnimationExporter(animation),
             UDNAAsset dna => new DnaExporter(dna),
             UWorld world => new WorldExporter(world),
+            UBlueprintGeneratedClass blueprint => new BlueprintExporter(blueprint),
+            UPaperTileMap map when map.Game is EGame.GAME_DeadByDaylight => new DeadByDaylightMapExporter(map),
             ALandscapeProxy landscape => new LandscapeMeshExporter(landscape),
             ULandscapeComponent landscape => new LandscapeMeshExporter2(landscape),
             USplineMeshComponent spline => new SplineMeshExporter(spline),
@@ -158,7 +214,7 @@ public sealed class ExportSession(Action<StreamingLevelFilterArgs, CancellationT
         };
     }
 
-    public ExportSession Add(ExporterBase exporter)
+    public IExportSession Add(ExporterBase exporter)
     {
         AddOrGet(exporter);
         return this;
@@ -176,10 +232,9 @@ public sealed class ExportSession(Action<StreamingLevelFilterArgs, CancellationT
         ArgumentNullException.ThrowIfNull(exporter);
         ThrowIfDisposed();
 
-        exporter._session = this;
         var isDependency = IsRunning && _exporterExecutionDepth.Value > 0;
         var canonical = _taskQueue.AddOrGet(exporter, isDependency, out var added, out var promoted);
-        canonical._session = this;
+        canonical.Attach(this);
 
         if (added)
         {
@@ -331,7 +386,7 @@ public sealed class ExportSession(Action<StreamingLevelFilterArgs, CancellationT
         }
     }
 
-    internal Task<UObject> ResolveDeferredExportAsync(
+    public Task<UObject> ResolveDeferredExportAsync(
         IFileProvider provider,
         GameFile packageFile,
         int exportIndex,
@@ -347,7 +402,7 @@ public sealed class ExportSession(Action<StreamingLevelFilterArgs, CancellationT
         var fullPath = Path.Combine(BaseDirectory.FullName, savePath) + nameSuffix + '.' + ext.ToLower();
         var dir = Path.GetDirectoryName(fullPath) ?? throw new InvalidOperationException($"Cannot determine directory for path: {fullPath}");
         Directory.CreateDirectory(dir);
-        return fullPath.Replace('/', '\\');
+        return fullPath.Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar);
     }
 
     public event PropertyChangedEventHandler? PropertyChanged;
@@ -406,7 +461,7 @@ public sealed class ExportSession(Action<StreamingLevelFilterArgs, CancellationT
         _options = null;
         _baseDirectory = null;
         PropertyChanged = null;
-        _streamingLevelFilterLock.Dispose();
+        StreamingLevelFilterLock.Dispose();
         GC.SuppressFinalize(this);
     }
 }

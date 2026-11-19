@@ -1,4 +1,4 @@
-﻿using CUE4Parse_Conversion.Options;
+using CUE4Parse_Conversion.Options;
 using CUE4Parse_Conversion.Writers.ActorX.Structs.Animations;
 using CUE4Parse_Conversion.Writers.UEFormat;
 using CUE4Parse.UE4.Assets.Exports.Animation;
@@ -11,17 +11,18 @@ public sealed class UEFormatAnimFormat(
     FModelSkeletonIdentity? targetSkeleton = null) : IAnimExportFormat
 {
     public string DisplayName => "UEFormat (ueanim)";
+    public string Extension => "ueanim";
 
     public IReadOnlyList<ExportFile> Build(string objectName, string objectPath, ExportOptions options, CAnimSet animSet)
     {
         var results = new List<ExportFile>(animSet.Sequences.Count);
         for (var i = 0; i < results.Capacity; i++)
         {
-            using var ar = new FArchiveWriter();
-            new UEAnim(objectName, objectPath, animSet, i, options, sourceAnimationPath, targetSkeleton).Save(ar);
+            using var Ar = new FArchiveWriter();
+            new UEAnim(objectName, objectPath, animSet, i, options, sourceAnimationPath, targetSkeleton).Save(Ar);
 
             var suffix = i == 0 ? "" : $"_SEQ{i}";
-            results.Add(new ExportFile("ueanim", ar.GetBuffer(), suffix));
+            results.Add(new ExportFile(Extension, Ar.GetBuffer(), suffix));
         }
 
         return results;
@@ -29,8 +30,8 @@ public sealed class UEFormatAnimFormat(
 
     public IReadOnlyList<ExportFile> BuildAnimStreamable(string objectName, string objectPath, ExportOptions options, UAnimStreamable animStreamable)
     {
-        using var ar = new FArchiveWriter();
-        new UEAnim(objectName, objectPath, animStreamable, options, sourceAnimationPath, targetSkeleton).Save(ar);
-        return [new ExportFile("ueanim", ar.GetBuffer())];
+        using var Ar = new FArchiveWriter();
+        new UEAnim(objectName, objectPath, animStreamable, options, sourceAnimationPath, targetSkeleton).Save(Ar);
+        return [new ExportFile(Extension, Ar.GetBuffer())];
     }
 }

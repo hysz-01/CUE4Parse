@@ -56,7 +56,7 @@ internal sealed class DeferredObjectExporter : ExporterBase
             }
 
             var exporter = ExportSession.CreateExporter(export);
-            exporter._session = _session;
+            exporter.Attach(_session!);
             return await exporter.ExportAsync(ct).ConfigureAwait(false);
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
